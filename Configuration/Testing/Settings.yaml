@@ -1,0 +1,6 @@
+# The tests of this package need the event log: the history is read from it, so without it
+# there is nothing to show.
+Neos:
+  Neos:
+    eventLog:
+      enabled: true

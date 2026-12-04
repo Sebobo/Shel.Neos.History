@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Shel\Neos\History\Domain\Repository;
 
+use Neos\ContentRepository\Domain\Utility\NodePaths;
 use Neos\Flow\Annotations as Flow;
 use Neos\Flow\Persistence\QueryResultInterface;
 use Neos\Neos\EventLog\Domain\Model\Event;
@@ -186,9 +187,72 @@ class NodeEventRepository extends EventRepository
             return $this->inheritedChangeEventsCache[$eventIdentifier];
         }
 
+        $changeEvents = $this->collectInheritedChangeEvents($publishEvent, [$eventIdentifier => true]);
+
+        return $this->inheritedChangeEventsCache[$eventIdentifier] = array_values($changeEvents);
+    }
+
+    /**
+     * Collect the change events of the publish events in the workspace the given publish event
+     * was published from - and, if those have no child events of their own, the change events
+     * of the publish events in the workspace they were published from.
+     *
+     * The chain of workspaces a document travels through can be longer than one hop: the
+     * personal workspace of the editor, the topic workspace, the review workspace and finally
+     * the live workspace. Every hop loses the change events of the hop before it, because they
+     * are already bound to the publish event of that hop - so a publish event without child
+     * events has to be resolved through the publish event of the workspace it came from.
+     *
+     * The change events are keyed by their identifier: a change event that is described by
+     * more than one publish event is only reported once.
+     *
+     * @param array<int, bool> $visited the identifiers of the publish events that were looked
+     *                                  at already, so that a cycle in the chain of workspaces
+     *                                  does not lead to an endless recursion
+     * @return array<int, Event> the change events, keyed by their identifier
+     */
+    private function collectInheritedChangeEvents(NodeEvent $publishEvent, array $visited): array
+    {
+        $changeEvents = [];
+        foreach ($this->findSourcePublishEvents($publishEvent) as $sourcePublishEvent) {
+            $sourceEventIdentifier = (int)$this->persistenceManager->getIdentifierByObject($sourcePublishEvent);
+            if (isset($visited[$sourceEventIdentifier])) {
+                continue;
+            }
+            $visited[$sourceEventIdentifier] = true;
+
+            $childEvents = $sourcePublishEvent->getChildEvents();
+            if (count($childEvents) === 0) {
+                // The publish event of the source workspace has no change events of its own:
+                // the changes it stands for are described one level further up the chain.
+                foreach ($this->collectInheritedChangeEvents($sourcePublishEvent, $visited) as $inheritedEvent) {
+                    $changeEvents[(int)$this->persistenceManager->getIdentifierByObject($inheritedEvent)] = $inheritedEvent;
+                }
+                continue;
+            }
+
+            foreach ($childEvents as $childEvent) {
+                /** @var Event $childEvent */
+                $changeEvents[(int)$this->persistenceManager->getIdentifierByObject($childEvent)] = $childEvent;
+            }
+        }
+
+        return $changeEvents;
+    }
+
+    /**
+     * Find the publish events in the workspace the given publish event was published from, for
+     * the same document node and the same dimensions, which were created after the previous
+     * publish of that node into the workspace of the given event.
+     *
+     * @return NodeEvent[]
+     */
+    private function findSourcePublishEvents(NodeEvent $publishEvent): array
+    {
+        $eventIdentifier = (int)$this->persistenceManager->getIdentifierByObject($publishEvent);
         $sourceWorkspaceName = $this->extractSourceWorkspaceName($publishEvent);
         if ($sourceWorkspaceName === null || $sourceWorkspaceName === $publishEvent->getWorkspaceName()) {
-            return $this->inheritedChangeEventsCache[$eventIdentifier] = [];
+            return [];
         }
 
         $query = $this->createQuery();
@@ -218,18 +282,15 @@ class NodeEventRepository extends EventRepository
         }
         $queryBuilder->orderBy('e.uid', 'ASC');
 
-        $changeEvents = [];
-        foreach ($query->execute() as $interveningPublishEvent) {
-            if (!$interveningPublishEvent instanceof NodeEvent) {
+        $sourcePublishEvents = [];
+        foreach ($query->execute() as $sourcePublishEvent) {
+            if (!$sourcePublishEvent instanceof NodeEvent) {
                 continue;
             }
-            foreach ($interveningPublishEvent->getChildEvents() as $childEvent) {
-                /** @var Event $childEvent */
-                $changeEvents[] = $childEvent;
-            }
+            $sourcePublishEvents[] = $sourcePublishEvent;
         }
 
-        return $this->inheritedChangeEventsCache[$eventIdentifier] = $changeEvents;
+        return $sourcePublishEvents;
     }
 
     /**
@@ -311,19 +372,25 @@ class NodeEventRepository extends EventRepository
     /**
      * Determine the name of the workspace the publish event was published from, as stored in
      * the node context path of the event data (e.g. "/sites/mysite/node-abc@other-workspace").
+     *
+     * The context path carries the dimension values behind the workspace name, separated by a
+     * semicolon - it is split the way the content repository splits it, so that the workspace
+     * name is the name and nothing else.
      */
     protected function extractSourceWorkspaceName(NodeEvent $publishEvent): ?string
     {
         $nodeContextPath = $publishEvent->getData()['nodeContextPath'] ?? null;
-        if (!is_string($nodeContextPath) || !str_contains($nodeContextPath, '@')) {
+        if (!is_string($nodeContextPath) || !NodePaths::isContextPath($nodeContextPath)) {
             return null;
         }
 
-        $sourceWorkspaceName = substr($nodeContextPath, strrpos($nodeContextPath, '@') + 1);
-        $dimensionSeparator = strpos($sourceWorkspaceName, '#');
-        if ($dimensionSeparator !== false) {
-            $sourceWorkspaceName = substr($sourceWorkspaceName, 0, $dimensionSeparator);
+        try {
+            $contextPath = NodePaths::explodeContextPath($nodeContextPath);
+        } catch (\InvalidArgumentException) {
+            return null;
         }
+
+        $sourceWorkspaceName = $contextPath['workspaceName'] ?? '';
 
         return $sourceWorkspaceName === '' ? null : $sourceWorkspaceName;
     }
@@ -331,9 +398,17 @@ class NodeEventRepository extends EventRepository
     /**
      * The uid of the publish event which published the same document node into the same target
      * workspace before the given one - used as lower bound of the inherited events.
+     *
+     * A publish can leave more than one publish event behind: the event log binds the change
+     * events with a query that writes to the database, and the flush that follows can create
+     * the event a second time. Those events belong to the same publish, so they are not the
+     * previous publish of the document - they are left out, which is why the events are
+     * looked for by their timestamp and not by their identifier.
      */
     protected function findPreviousPublishEventUid(NodeEvent $publishEvent): ?int
     {
+        $timestamp = new \DateTime($publishEvent->getTimestamp()->format('Y-m-d H:i:s'));
+
         $query = $this->createQuery();
         $queryBuilder = $query->getQueryBuilder();
         $queryBuilder
@@ -342,17 +417,15 @@ class NodeEventRepository extends EventRepository
             ->andWhere('e.workspaceName = :workspaceName')
             ->andWhere('e.documentNodeIdentifier = :documentNodeIdentifier')
             ->andWhere('e.dimensionsHash = :dimensionsHash')
+            ->andWhere('e.timestamp < :timestamp')
             ->setParameter('eventType', 'Node.Published')
             ->setParameter('workspaceName', $publishEvent->getWorkspaceName())
             ->setParameter('documentNodeIdentifier', $publishEvent->getDocumentNodeIdentifier())
             ->setParameter('dimensionsHash', $publishEvent->getDimensionsHash())
+            ->setParameter('timestamp', $timestamp)
         ;
         $queryBuilder->orderBy('e.uid', 'DESC');
         $query->setLimit(1);
-        $queryBuilder
-            ->andWhere('e.uid < :publishEventUid')
-            ->setParameter('publishEventUid', $this->persistenceManager->getIdentifierByObject($publishEvent))
-        ;
 
         $results = $query->execute()->toArray();
         $previousPublishEvent = $results === [] ? null : reset($results);

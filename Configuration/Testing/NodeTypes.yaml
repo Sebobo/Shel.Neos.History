@@ -1,0 +1,17 @@
+# The node type of the tests. It is only available in the "Testing" context.
+#
+# The tests must not depend on the node types of the installation they run in, so the type
+# they need is defined here. The super type is the one of Neos itself, so the tests run
+# against the distribution of the CI as well.
+#
+# It is a document, because the history is about documents: the publish event of a workspace
+# is created for the document a page belongs to.
+'Shel.Neos.History:Testing:Document.Page':
+  superTypes:
+    'Neos.Neos:Document': true
+  properties:
+    title:
+      type: string
+  childNodes:
+    main:
+      type: 'Neos.Neos:ContentCollection'
